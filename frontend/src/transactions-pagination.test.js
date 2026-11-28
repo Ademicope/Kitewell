@@ -26,6 +26,8 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
                     call: paymentsCallMock,
                     cursor: cursorMock,
                   }),
+                  call: paymentsCallMock,
+                  cursor: cursorMock,
                 }),
               }),
             }),
