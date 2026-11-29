@@ -24,7 +24,9 @@ export function networkParam(networkOrOptions) {
 export async function fetchNetworkInfo() {
   const res = await fetch(`${API_BASE}/api/network`);
   if (!res.ok) throw new Error("Backend network endpoint failed");
-  return res.json();
+  const data = await res.json();
+  if (data && typeof data === "object") data.arrivedAt = Date.now();
+  return data;
 }
 
 export async function fetchHealth() {
@@ -54,6 +56,7 @@ export async function fetchAccountViaApi(publicKey, network, options = {}) {
     : await fetch(url);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Account fetch failed");
+  if (data && typeof data === "object") data.arrivedAt = Date.now();
   return data;
 }
 

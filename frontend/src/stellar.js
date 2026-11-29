@@ -9,11 +9,10 @@ import {
   isFriendbotAvailable,
   NETWORKS,
 } from "./network";
-import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
 import { calculateMinimumBalance } from "./accountReserve";
-import { mapOutgoingSponsorships } from "./outgoingSponsorships";
 import { paymentMemoFields } from "./paymentMemo";
-
+import { ORDER_BOOK_LEVELS, orderBookView } from "./orderBook";
+import { mapOutgoingSponsorships } from "./outgoingSponsorships";
 /** Shown in the lab panel when Horizon asks the client to slow down. */
 export const HORIZON_SLOWDOWN_MESSAGE =
   "The network asked the lab to slow down.";
@@ -115,304 +114,17 @@ function defaultSleep(ms, signal) {
       reject(abortError());
       return;
     }
-
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-
-    function onAbort() {
-      clearTimeout(timer);
-      reject(abortError());
-    }
-
-    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(abortError());
+      },
+      { once: true }
+    );
   });
 }
-
-/**
- * Run a Horizon lab read with shared per-network 429 backoff.
- *
- * On 429: waits Retry-After (or 2/4/8…≤30s), then rejects with
- * {@link HORIZON_SLOWDOWN_MESSAGE}. A later success resets the clock.
- * A 500 (or any non-429) is rethrown unchanged. The wait is cancelled when
- * `signal` aborts (unmount / network change).
- *
- * @template T
- * @param {() => Promise<T>} fn
- * @param {object} [options]
- * @param {AbortSignal} [options.signal]
- * @param {(ms: number, signal?: AbortSignal) => Promise<void>} [options.sleep]
- * @returns {Promise<T>}
- */
-export async function withHorizon429Backoff(fn, options = {}) {
-  const { signal, sleep = defaultSleep } = options;
-
-  if (signal?.aborted) throw abortError();
-
-  try {
-    const result = await fn();
-    resetHorizon429Backoff();
-    return result;
-  } catch (error) {
-    if (!isHorizon429(error)) throw error;
-
-    const waitSeconds = recordHorizon429(error);
-    await sleep(waitSeconds * 1000, signal);
-    throw new Error(HORIZON_SLOWDOWN_MESSAGE);
-  }
-}
-
-export async function getLatestLedger(networkId = getActiveNetworkId()) {
-  const network = NETWORKS[networkId];
-  if (!network) {
-    throw new Error(`Unsupported network: ${networkId}`);
-  }
-
-  const response = await new StellarSdk.Horizon.Server(network.horizonUrl)
-    .ledgers()
-    .order("desc")
-    .limit(1)
-    .call();
-  const ledger = response.records?.[0];
-  if (!ledger) {
-    throw new Error("Horizon returned no latest ledger.");
-  }
-
-  const sequence = Number(ledger.sequence);
-  const closedAt = Date.parse(ledger.closed_at);
-  const baseFee = String(ledger.base_fee_in_stroops ?? "");
-  const baseReserve = String(ledger.base_reserve_in_stroops ?? "");
-  if (!Number.isSafeInteger(sequence) || sequence < 1) {
-    throw new Error("Latest ledger has an invalid sequence.");
-  }
-  if (!Number.isFinite(closedAt)) {
-    throw new Error("Latest ledger has an invalid close time.");
-  }
-  if (!/^\d+$/.test(baseFee)) {
-    throw new Error("Latest ledger has an invalid base fee.");
-  }
-  if (!/^[1-9]\d*$/.test(baseReserve)) {
-    throw new Error("Latest ledger has an invalid base reserve.");
-  }
-
-  return {
-    sequence,
-    closedAt: new Date(closedAt).toISOString(),
-    baseFeeInStroops: baseFee,
-    baseReserveInStroops: baseReserve,
-  };
-}
-
-export async function getLatestBaseReserve() {
-  const response = await getServer()
-    .ledgers()
-    .order("desc")
-    .limit(1)
-    .call();
-  const baseReserve = response.records?.[0]?.base_reserve_in_stroops;
-  if (!/^\d+$/.test(String(baseReserve ?? "")) || Number(baseReserve) <= 0) {
-    throw new Error("Latest ledger did not include a valid base reserve.");
-  }
-  return String(baseReserve);
-}
-
-export function isFederationAddress(destination) {
-  return typeof destination === "string" && destination.includes("*");
-}
-
-/**
- * Resolve a SEP-2 federation address to a Stellar account.
- * Public keys and other strings without an asterisk are returned unchanged.
- */
-export async function resolveFederationAddress(destination) {
-  const value = typeof destination === "string" ? destination.trim() : "";
-  if (!value) return value;
-  if (!isFederationAddress(value)) return value;
-
-  const separator = value.indexOf("*");
-  const name = value.slice(0, separator).trim();
-  const domain = value.slice(separator + 1).trim();
-  if (!name || !domain) {
-    throw new Error("Federation address must look like name*domain.");
-  }
-
-  let tomlResponse;
-  try {
-    tomlResponse = await fetch(`https://${domain}/.well-known/stellar.toml`);
-  } catch {
-    throw new Error(`Could not load stellar.toml for ${domain}.`);
-  }
-  if (!tomlResponse.ok) {
-    throw new Error(`Could not load stellar.toml for ${domain}.`);
-  }
-
-  const toml = await tomlResponse.text();
-  const federationMatch = toml.match(
-    /^\s*FEDERATION_SERVER\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*(?:#.*)?$/im
-  );
-  const federationServer = (
-    federationMatch?.[1] ||
-    federationMatch?.[2] ||
-    federationMatch?.[3] ||
-    ""
-  ).trim();
-  if (!federationServer) {
-    throw new Error(`${domain} has no FEDERATION_SERVER in its stellar.toml.`);
-  }
-
-  let federationUrl;
-  try {
-    federationUrl = new URL(federationServer);
-  } catch {
-    throw new Error(`${domain} has an invalid FEDERATION_SERVER URL.`);
-  }
-  federationUrl.searchParams.set("type", "name");
-  federationUrl.searchParams.set("q", value);
-
-  let federationResponse;
-  try {
-    federationResponse = await fetch(federationUrl.toString());
-  } catch {
-    throw new Error("Federation lookup failed. Try again in a moment.");
-  }
-  if (!federationResponse.ok) {
-    throw new Error("Federation lookup failed. Check the federation address.");
-  }
-
-  let federation;
-  try {
-    federation = await federationResponse.json();
-  } catch {
-    throw new Error("Federation server returned an invalid response.");
-  }
-
-  const account = typeof federation.account === "string" ? federation.account.trim() : "";
-  if (!StellarSdk.StrKey.isValidEd25519PublicKey(account)) {
-    throw new Error("Federation lookup did not return a valid Stellar account.");
-  }
-  return account;
-}
-
-export const resolvePaymentDestination = resolveFederationAddress;
-
-/** The Kitewell backend is configured for Testnet, so skip it elsewhere. */
-function backendIsUsable() {
-  // The backend serves payments and account details for every network we
-  // support, including TESTNET and FUTURENET.
-  return true;
-}
-
-export function explorerAccountUrl(publicKey) {
-  const network = getActiveNetwork();
-  return network.explorerBase
-    ? `${network.explorerBase}/account/${publicKey}`
-    : `${network.horizonUrl}/accounts/${publicKey}`;
-}
-
-/**
- * Explorer link for a transaction hash. Defaults to the active network; pass a
- * network to build the link for a specific one.
- */
-export function explorerTxUrl(hash, network = getActiveNetwork()) {
-  return network.explorerBase
-    ? `${network.explorerBase}/tx/${hash}`
-    : `${network.horizonUrl}/transactions/${hash}`;
-}
-
-/**
- * Read Horizon's `/fee_stats` and expose the last ledger's charged-fee mode and
- * the p10/p99 percentiles used by the fee selector.
- *
- * @returns {Promise<{mode: string, p10: string, p99: string, lastLedger: string|null}>}
- */
-export async function getFeeStats() {
-  const stats = await getServer().feeStats();
-  const charged = stats?.fee_charged ?? {};
-  const fallback = String(
-    stats?.last_ledger_base_fee ?? StellarSdk.BASE_FEE
-  );
-
-  return {
-    mode: String(charged.mode ?? fallback),
-    p10: String(charged.p10 ?? fallback),
-    p99: String(charged.p99 ?? fallback),
-    lastLedger: stats?.last_ledger ? String(stats.last_ledger) : null,
-  };
-}
-
-export const MAX_ASSET_CODE_LENGTH = 12;
-export const MAX_DATA_NAME_BYTES = 64;
-export const MAX_DATA_VALUE_BYTES = 64;
-
-export function utf8ByteLength(value) {
-  return new TextEncoder().encode(value == null ? "" : String(value)).length;
-}
-
-export function validateDataName(name) {
-  const normalized = String(name ?? "");
-  if (!normalized) throw new Error("Data name is required.");
-  if (utf8ByteLength(normalized) > MAX_DATA_NAME_BYTES) {
-    throw new Error("Data name must be 64 UTF-8 bytes or fewer.");
-  }
-  return normalized;
-}
-
-export function validateDataValue(value) {
-  const normalized = value == null ? "" : String(value);
-  if (utf8ByteLength(normalized) > MAX_DATA_VALUE_BYTES) {
-    throw new Error("Data value must be 64 UTF-8 bytes or fewer.");
-  }
-  return normalized;
-}
-
-export function formatDataValue(value) {
-  if (value == null) return "";
-
-  let bytes;
-  if (typeof value === "string") {
-    try {
-      const binary = atob(value);
-      bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    } catch {
-      bytes = new TextEncoder().encode(value);
-    }
-  } else if (value instanceof Uint8Array) {
-    bytes = value;
-  } else {
-    bytes = new TextEncoder().encode(String(value));
-  }
-
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  }
-}
-
-export function mapAccountDataEntries(account) {
-  if (Array.isArray(account?.dataEntries)) {
-    return account.dataEntries
-      .filter((entry) => entry && typeof entry.name === "string")
-      .map((entry) => ({ name: entry.name, value: entry.value }));
-  }
-
-  let data = account?.data_attr;
-  if ((!data || typeof data !== "object") && typeof account?.data === "function") {
-    data = account.data();
-  } else if ((!data || typeof data !== "object") && account?.data && typeof account.data === "object") {
-    data = account.data;
-  }
-  if (!data || typeof data !== "object") return [];
-  return Object.entries(data)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, value]) => ({ name, value }));
-}
-
-export const getAccountDataEntries = mapAccountDataEntries;
-export const formatAccountDataValue = formatDataValue;
-export const validateManageDataName = validateDataName;
-export const validateManageDataValue = validateDataValue;
 
 export function validateAccountMerge(source, destination, retypeDestination) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(source)) {
@@ -878,8 +590,7 @@ async function readBaseReserve() {
   return baseReserve;
 }
 
-function mapHorizonBalances(account, baseReserve = 0.5) {
-  const subentryCount = account.subentry_count || 0;
+function mapHorizonBalances(account) {
   return account.balances.map((b) => {
     const sellingLiabilities = b.selling_liabilities ?? "0";
     const buyingLiabilities = b.buying_liabilities ?? "0";
@@ -1089,7 +800,7 @@ function offerAssetDescriptor(asset) {
   }
   throw new Error("Horizon returned an invalid offer asset.");
 }
-
+/** Load all open offers owned by the connected account from Horizon. */
 /**
  * Load and normalize the active offers for a Stellar account.
  */
@@ -1106,7 +817,6 @@ export async function getOpenOffers(publicKey, options = {}) {
     return offers;
   }, options);
 }
-
 /** Build a JSON-serialisable snapshot of an account for download. */
 export async function getAccountSnapshot(publicKey) {
   if (!publicKey || typeof publicKey !== "string") {
@@ -1326,7 +1036,6 @@ export async function getClaimableBalances(publicKey) {
 }
 
 export const listClaimableBalances = getClaimableBalances;
-
 /**
  * Load one liquidity pool (both reserves and total shares) from Horizon.
  *
@@ -1905,7 +1614,6 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   if (cursor) builder = builder.cursor(cursor);
   const response = await builder.call();
   const records = response.records || [];
-
   return {
     records: records.map((trade) => ({
       id: trade.id,

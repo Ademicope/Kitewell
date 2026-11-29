@@ -853,6 +853,33 @@ export async function setPausedWithFreighter(
 }
 
 /** Remove the connected builder's own check-in with their signature. */
+
+export async function registerBuilderWithFreighter(
+  publicKey,
+  contractId,
+  name,
+  expectedPassphrase = currentPassphrase()
+) {
+  const trimmed = (name || "").trim();
+  if (!trimmed) {
+    throw new Error("Enter a builder name to register.");
+  }
+  if ([...trimmed].length > 64) {
+    throw new Error("Builder name must be 64 characters or fewer.");
+  }
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  await assertFreighterNetwork(expectedPassphrase);
+
+  return kitewellClient(contractId).register(
+    publicKey,
+    trimmed,
+    freighterSigner(publicKey)
+  );
+}
+
 export async function unregisterBuilderWithFreighter(
   publicKey,
   contractId,
@@ -2735,3 +2762,93 @@ export {
   addSignatureToEnvelopeWithFreighter,
   submitMultisigEnvelope,
 } from "./multisigEnvelope";
+
+export async function confirmPaymentWithFreighter(prepared, publicKey) {
+  if (!prepared?.transaction) {
+    throw new Error("Confirm a prepared payment transaction first.");
+  }
+  if (!publicKey) {
+    throw new Error("A connected Stellar account is required.");
+  }
+  const signedTx = await signWithFreighter(
+    prepared.transaction.toXDR(),
+    publicKey
+  );
+  return getServer().submitTransaction(signedTx);
+}
+
+export function computeWasmHash(wasmBytes) {
+  const bytes = normalizeWasmBytes(wasmBytes);
+  const hashBytes = StellarSdk.hash(Buffer.from(bytes));
+  return Buffer.from(hashBytes).toString("hex");
+}
+
+export function compareWasmHashes(localHash, onChainHash) {
+  if (!onChainHash) {
+    return {
+      match: false,
+      message: "There is no on-chain hash.",
+      hasOnChainHash: false,
+    };
+  }
+  if (!localHash) {
+    return {
+      match: false,
+      message: "No local wasm hash available.",
+      hasOnChainHash: true,
+    };
+  }
+  const match = localHash.toLowerCase() === onChainHash.toLowerCase();
+  return {
+    match,
+    hasOnChainHash: true,
+    message: match
+      ? "The installed code is this lab's wasm."
+      : "The installed code differs from this lab's wasm.",
+  };
+}
+
+export async function readPausedState(contractId) {
+  if (!StellarSdk.StrKey.isValidContract(contractId)) {
+    throw new Error(
+      "Contract ID must be a valid Soroban contract strkey (C…)."
+    );
+  }
+  const contract = new StellarSdk.Contract(contractId);
+  const source = new StellarSdk.Account(ZERO_ADDRESS, "0");
+  const tx = buildContractTx(contract, "paused", [], source, 30);
+  try {
+    const sim = await sorobanRpc.simulateTransaction(tx);
+    if (sim.error) {
+      if (sim.error.includes("MissingValue")) {
+        return false;
+      }
+      throw new Error(`paused() simulation failed: ${sim.error}`);
+    }
+    return sim.result?.retval ? Boolean(StellarSdk.scValToNative(sim.result.retval)) : false;
+  } catch (err) {
+    if (err.message && err.message.includes("MissingValue")) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export function filterEventsByBuilder(events = [], builderAddress) {
+  if (!builderAddress || !builderAddress.trim()) {
+    return { events: events || [], active: false, filteredOutNonBuilder: false };
+  }
+  const trimmed = builderAddress.trim();
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(trimmed)) {
+    throw new Error("Invalid builder address.");
+  }
+  const matching = (events || []).filter((e) => {
+    const addr = e.caller || e.builder;
+    return addr === trimmed;
+  });
+  return {
+    events: matching,
+    active: true,
+    filteredOutNonBuilder: true,
+  };
+}
