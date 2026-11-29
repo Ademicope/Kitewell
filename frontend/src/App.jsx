@@ -84,6 +84,7 @@ import {
   getTransactionMemos,
   buildPaymentsCsv,
   PAYMENTS_CSV_FILENAME,
+  getAccountMergeBlockers,
   formatDataValue,
   isBinaryDataValue,
 } from "./stellar";
@@ -307,9 +308,36 @@ export default function App() {
     destination: "",
     startingBalance: "",
   });
+  const [mergeForm, setMergeForm] = useState({ destination: "", retypeDestination: "" });
+  const [mergeBlockers, setMergeBlockers] = useState([]);
+
+  useEffect(() => {
+    if (!publicKey) {
+      setMergeBlockers([]);
+      return;
+    }
+    let cancelled = false;
+    getAccountMergeBlockers(publicKey)
+      .then((blockers) => {
+        if (!cancelled) setMergeBlockers(blockers);
+      })
+      .catch(() => {
+        if (!cancelled) setMergeBlockers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [publicKey]);
   const [baseReserveInStroops, setBaseReserveInStroops] = useState(null);
   const [reserveError, setReserveError] = useState(null);
   const [reserveSubentryCount, setReserveSubentryCount] = useState("0");
+  const [limitChangeForm, setLimitChangeForm] = useState({});
+  const [openOffers, setOpenOffers] = useState([]);
+  const [offerPrices, setOfferPrices] = useState({});
+  const [offerError, setOfferError] = useState(null);
+  const [offerLoading, setOfferLoading] = useState(false);
+  const [offerRefresh, setOfferRefresh] = useState(0);
+  const [offerResult, setOfferResult] = useState(null);
   const [pathForm, setPathForm] = useState({
     mode: "strictSend",
     destination: "",
@@ -804,7 +832,6 @@ export default function App() {
       setLoading("");
     }
   };
-
   const refreshAccountDetails = async () => {
     if (!publicKey) return;
     try {
@@ -942,7 +969,6 @@ export default function App() {
       setLoading("");
     }
   };
-
   const handleClaimClaimable = async (balance) => {
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     setLoading(`claimable-${balance.id}`);
@@ -970,7 +996,6 @@ export default function App() {
       setLoading("");
     }
   };
-
   const handleConnect = async () => {
     setLoading("connect");
     try {
@@ -2873,42 +2898,6 @@ export default function App() {
     if (activeNetwork.id !== "TESTNET") {
       return showToast("Contract deploy is Testnet-only.", "error");
     }
-  const handleSimulateRegister = async () => {
-
-    if (!publicKey) return showToast("Connect Freighter first.", "error");
-    const contractId = labInfo?.network?.contract?.kitewell;
-    if (!contractId) {
-      return showToast(
-        "No contract id configured — deploy first (contracts/README.md).",
-        "error"
-  useEffect(() => () => stopOfferWatch(), [stopOfferWatch]);
-
-  const handleInspect = (event) => {
-    event.preventDefault();
-    setInspectError(null);
-    setInspectResult(null);
-    try {
-      setInspectResult(
-        decodeTransactionEnvelope(inspectForm.xdr, activeNetwork.passphrase)
-
-      );
-    } catch (e) {
-      setInspectError(e.message || "XDR could not be read.");
-    }
-  };
-
-  const copyContractId = async (contractId) => {
-    const result = await copyToClipboardResult(contractId);
-    showToast(
-      result.ok ? "Contract id copied." : "Could not copy — select the id manually.",
-      result.ok ? "success" : "error"
-    );
-  };
-
-  const handleDeploy = async () => {
-    if (activeNetwork.id !== "TESTNET") {
-      return showToast("Contract deploy is Testnet-only.", "error");
-    }
     if (!publicKey) return showToast("Connect Freighter first.", "error");
     if (!wasmFile) return showToast("Choose the built kitewell.wasm first.", "error");
 
@@ -3599,6 +3588,90 @@ export default function App() {
                       </a>
                     </div>
                   )}
+                  <div className="section__row">
+                    <button className="btn btn--secondary" type="button" onClick={handleDisconnect}>
+                      Disconnect
+                    </button>
+                    <button
+                      className="btn btn--secondary"
+                      type="button"
+                      onClick={handleDownloadAccountSnapshot}
+                      disabled={loading === "snapshot"}
+                      title="Download a JSON snapshot of this account"
+                    >
+                      {loading === "snapshot" ? (
+                        <>
+                          <Spinner /> Exporting…
+                        </>
+                      ) : (
+                        "Download account JSON"
+                      )}
+                    </button>
+                  </div>
+                  <form className="form" onSubmit={handleMergeAccount} style={{ marginTop: 16 }}>
+                    <h3 className="subhead">Merge account</h3>
+                    <p className="muted">
+                      Send all XLM to another account and close this one. The account can only be
+                      merged once it has no trustlines, offers, data entries, or created claimable
+                      balances.
+                    </p>
+                    {mergeBlockers.length > 0 && (
+                      <div className="info-box info-box--warning" role="alert">
+                        <span className="eyebrow">Merge blocked</span>
+                        <ul>
+                          {mergeBlockers.map((blocker) => (
+                            <li key={blocker}>{blocker}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    <label className="label" htmlFor="merge-destination">
+                      Destination public key
+                    </label>
+                    <input
+                      id="merge-destination"
+                      className="input"
+                      value={mergeForm.destination}
+                      onChange={(e) =>
+                        setMergeForm((prev) => ({
+                          ...prev,
+                          destination: e.target.value,
+                        }))
+                      }
+                      placeholder="G..."
+                      required
+                    />
+                    <label className="label" htmlFor="merge-retype">
+                      Retype destination public key
+                    </label>
+                    <input
+                      id="merge-retype"
+                      className="input"
+                      value={mergeForm.retypeDestination}
+                      onChange={(e) =>
+                        setMergeForm((prev) => ({
+                          ...prev,
+                          retypeDestination: e.target.value,
+                        }))
+                      }
+                      placeholder="G..."
+                      required
+                    />
+                    <button
+                      className="btn btn--primary"
+                      type="submit"
+                      disabled={loading === "merge" || mergeBlockers.length > 0}
+                    >
+                      {loading === "merge" ? (
+                        <>
+                          <Spinner /> Merging…
+                        </>
+                      ) : (
+                        "Merge account"
+                      )}
+                    </button>
+                  </form>
+
                   <div className="info-box">
                     <span className="eyebrow">Sponsorships given</span>
                     {sponsorshipsError ? (
