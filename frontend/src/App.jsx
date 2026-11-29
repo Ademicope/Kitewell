@@ -37,6 +37,10 @@ import {
   createSponsoredAccountDraft,
   sponsorAccountCreationWithFreighter,
   deployKitewellContract,
+  computeWasmHash,
+  compareWasmHashes,
+  readPausedState,
+  filterEventsByBuilder,
 } from "./freighter";
 import {
   appendBuilderPage,
@@ -355,6 +359,17 @@ export default function App() {
   const [sessionContractId, setSessionContractId] = useState(null);
   const [deployedContracts, setDeployedContracts] = useState([]);
   const [wasmFile, setWasmFile] = useState(null);
+  const [localWasmHash, setLocalWasmHash] = useState(null);
+  const [onChainWasmHash, setOnChainWasmHash] = useState(null);
+  const [wasmCompareResult, setWasmCompareResult] = useState(null);
+  const [registrationPaused, setRegistrationPaused] = useState(null);
+  const [pausedReadError, setPausedReadError] = useState(null);
+  const [builderFilterInput, setBuilderFilterInput] = useState("");
+  const [activeBuilderFilter, setActiveBuilderFilter] = useState("");
+  const [builderFilterError, setBuilderFilterError] = useState(null);
+  const [accountFiguresTimestamp, setAccountFiguresTimestamp] = useState(null);
+  const [accountFiguresStale, setAccountFiguresStale] = useState(false);
+
   const [confirmRedeploy, setConfirmRedeploy] = useState(false);
   const [deployError, setDeployError] = useState(null);
   const tabRefs = useRef([]);
