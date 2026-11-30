@@ -27,9 +27,6 @@ const HORIZON_429_MAX_WAIT_SEC = 30;
  */
 const horizon429BackoffByNetwork = new Map();
 
-function getServer() {
-  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-}
 
 /** @param {unknown} error */
 export function isHorizon429(error) {
@@ -114,18 +111,53 @@ function defaultSleep(ms, signal) {
       reject(abortError());
       return;
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(abortError());
-      },
-      { once: true }
-    );
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortError());
+    }
+
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
+/**
+ * Run a Horizon lab read with shared per-network 429 backoff.
+ *
+ * On 429: waits Retry-After (or 2/4/8…≤30s), then rejects with
+ * {@link HORIZON_SLOWDOWN_MESSAGE}. A later success resets the clock.
+ * A 500 (or any non-429) is rethrown unchanged. The wait is cancelled when
+ * `signal` aborts (unmount / network change).
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {(ms: number, signal?: AbortSignal) => Promise<void>} [options.sleep]
+ * @returns {Promise<T>}
+ */
+export async function withHorizon429Backoff(fn, options = {}) {
+  const { signal, sleep = defaultSleep } = options;
+
+  if (signal?.aborted) throw abortError();
+
+  try {
+    const result = await fn();
+    resetHorizon429Backoff();
+    return result;
+  } catch (error) {
+    if (!isHorizon429(error)) throw error;
+
+    const waitSeconds = recordHorizon429(error);
+    await sleep(waitSeconds * 1000, signal);
+    throw new Error(HORIZON_SLOWDOWN_MESSAGE);
+  }
+}
 export function validateAccountMerge(source, destination, retypeDestination) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(source)) {
     throw new Error("Connect a valid Freighter address first.");
@@ -452,6 +484,14 @@ export function buildAsset({ isNative, code, issuer } = {}) {
   }
 
   return new StellarSdk.Asset(normalizedCode.toUpperCase(), issuer);
+}
+
+function mapOrderBookRows(rows = []) {
+  return rows.slice(0, 10).map((row) => ({
+    amount: row.amount,
+    price: row.price,
+    priceR: row.price_r,
+  }));
 }
 
 /** Read the public Horizon order book for a validated pair of SDK assets. */
@@ -991,7 +1031,6 @@ export async function getAccountOffers(publicKey, options = {}) {
       const price = offer.price_r ?? offer.price;
       if (
         offerId === undefined ||
-        offer.amount === undefined ||
         !price ||
         price.n === undefined ||
         price.d === undefined
@@ -1003,7 +1042,12 @@ export async function getAccountOffers(publicKey, options = {}) {
         offerId: String(offerId),
         selling: offerAssetDescriptor(offer.selling),
         buying: offerAssetDescriptor(offer.buying),
-        amount: String(offer.amount),
+        // A missing amount stays null: the row shows it as unknown and
+        // cannot cancel it, instead of the whole list failing to load.
+        amount:
+          offer.amount === undefined || offer.amount === null
+            ? null
+            : String(offer.amount),
         priceNumerator: String(price.n),
         priceDenominator: String(price.d),
       };
@@ -1549,17 +1593,6 @@ export function mapPendingTransaction(record) {
   };
 }
 
-/**
- * Load one page of trades for an account.
- *
- * @param {string} publicKey Account to page through.
- * @param {number} [limit] Page size; Horizon caps it at 200 server-side.
- * @param {string} [cursor] Paging cursor from the previous page; omit for the
- *   first page.
- * @returns {Promise<{ records: object[], nextCursor: string|null }>} The
- *   mapped trade records plus the cursor for the next page (null on the last
- *   page).
- */
 /** How often an offer watch re-reads the order book by default. */
 export const OFFER_POLL_INTERVAL_MS = 5000;
 
@@ -1721,6 +1754,8 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   return {
     records: records.map((trade) => ({
       id: trade.id,
+      ledger: tradeLedger(trade),
+      transaction_hash: hashes[index],
       ledger_close_time: trade.ledger_close_time,
       offer_id: trade.offer_id,
       base_account: trade.base_account,
