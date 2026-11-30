@@ -19,6 +19,10 @@ import {
   clawbackWithFreighter,
   readKitewellState,
   registerBuilderWithFreighter,
+  sendSacTransferWithFreighter,
+  inspectInnerEnvelope,
+  feeBumpInnerEnvelopeWithFreighter,
+  isTxBadSeqFailure,
   readAdminState,
   proposeAdminWithFreighter,
   acceptAdminWithFreighter,
@@ -62,13 +66,14 @@ import {
   getOpenOffers,
   getPendingTransactions,
   getClaimableBalances,
-  getSponsoredTrustlines,
-  getOutgoingSponsorships,
+  getClaimableBalancesForClaimant,
   getSponsoredClaimableBalances,
-  getOrderBook,
   getAccountTrades,
   isHorizonSlowdownError,
   HORIZON_SLOWDOWN_MESSAGE,
+  getSponsoredTrustlines,
+  getOutgoingSponsorships,
+  getOrderBook,
   getLiquidityPool,
   liquidityPoolDeposit,
   liquidityPoolWithdraw,
@@ -216,8 +221,7 @@ const MEMO_FIELDS = {
     inputMode: "numeric",
   },
   hash: {
-    maxLength: 64,
-    pattern: "[0-9a-fA-F]{64}",
+    maxLength: 128,
     placeholder: "64 hexadecimal characters",
   },
 };
@@ -279,8 +283,6 @@ export default function App() {
     direction: "",
   });
   const [historyError, setHistoryError] = useState(null);
-  const [trades, setTrades] = useState([]);
-  const [tradesNextCursor, setTradesNextCursor] = useState(null);
   const [loading, setLoading] = useState("");
   const [toast, setToast] = useState(null);
   const [transactionFailure, setTransactionFailure] = useState(null);
@@ -388,6 +390,10 @@ export default function App() {
   const [proposeAdminForm, setProposeAdminForm] = useState({ address: "" });
   const [registerForm, setRegisterForm] = useState({ name: "" });
   const [lastRegisterTx, setLastRegisterTx] = useState(null);
+  const [sacForm, setSacForm] = useState({ assetKey: "", destination: "", amount: "" });
+  const [feeBumpForm, setFeeBumpForm] = useState({ innerXdr: "", feePerOperation: "" });
+  const [innerEnvelopeInfo, setInnerEnvelopeInfo] = useState(null);
+  const [feeBumpResult, setFeeBumpResult] = useState(null);
   const [renameForm, setRenameForm] = useState({ name: "" });
   const [inspectForm, setInspectForm] = useState({ xdr: "" });
   const [inspectResult, setInspectResult] = useState(null);
@@ -425,6 +431,9 @@ export default function App() {
     ledgerTime: "",
   });
   const [claimableResult, setClaimableResult] = useState(null);
+  const [claimableToClaim, setClaimableToClaim] = useState([]);
+  const [selectedSigners, setSelectedSigners] = useState([]);
+  const [horizonNotice, setHorizonNotice] = useState(null);
   const [failedSubmits, setFailedSubmits] = useState([]);
   const failedSubmitLogRef = useRef(createFailedSubmitLog());
   const [webAuthForm, setWebAuthForm] = useState({ endpoint: "", serverAccount: "" });
@@ -786,6 +795,9 @@ export default function App() {
       setHorizonNotice(null);
       const claimables = await getSponsoredClaimableBalances(publicKey).catch(() => []);
       setClaimableBalances(claimables);
+      getClaimableBalancesForClaimant(publicKey)
+        .then((rows) => setClaimableToClaim(rows))
+        .catch(() => setClaimableToClaim([]));
       try {
         const details = await getAccountDetails(publicKey, { signal });
         const latestLedger = await fetchLatestHorizonLedger(
@@ -854,11 +866,7 @@ export default function App() {
 
     setLoading("data-set");
     try {
-      await manageDataWithFreighter(
-        publicKey,
-        dataForm.name,
-        dataForm.hex ? parseHexDataValue(dataForm.value) : dataForm.value
-      );
+      await manageDataWithFreighter(publicKey, dataForm.name, dataForm.value);
       setDataForm({ name: "", value: "" });
       await refreshAccountDetails();
       showToast("Account data submitted.");
@@ -922,6 +930,20 @@ export default function App() {
       setLoading("");
     }
   }, [publicKey]);
+
+  const handleSubmitFailure = async (error, existingMessage) => {
+    if (!isTxBadSeqFailure(error)) {
+      showToast(existingMessage || error.message || "Transaction failed.", "error");
+      return;
+    }
+    try {
+      const details = await getAccountDetails(publicKey);
+      setAccountDetails(details);
+      showToast(`Sequence was stale. Reloaded; next try will use sequence ${details.sequence}.`, "info");
+    } catch {
+      showToast("Sequence was stale, but the new sequence could not be read.", "error");
+    }
+  };
 
   const handleCreateClaimable = async (e) => {
     e.preventDefault();
@@ -1290,9 +1312,7 @@ export default function App() {
       showToast(`Trustline for ${code} submitted.`);
       startTxWatch(result.hash);
     } catch (err) {
-      trackFailedSubmit("changeTrust", err);
-      setTransactionFailure(err.transactionFailure ?? null);
-      showToast(err.message || "Change trust failed.", "error");
+      await handleSubmitFailure(err, err.message || "Change trust failed.");
     } finally {
       submitGuardRef.current.end("trust");
       setLoading("");
@@ -1399,9 +1419,7 @@ export default function App() {
       showToast(`${asset.code} trustline removed.`);
       startTxWatch(result.hash);
     } catch (err) {
-      trackFailedSubmit("changeTrust", err);
-      setTransactionFailure(err.transactionFailure ?? null);
-      showToast(err.message || `Could not remove the ${asset.code} trustline.`, "error");
+      await handleSubmitFailure(err, err.message || `Could not remove the ${asset.code} trustline.`);
     } finally {
       submitGuardRef.current.end(guardKey);
       setLoading("");
@@ -1462,6 +1480,15 @@ export default function App() {
     ) {
       showToast("Text memos must be 28 UTF-8 bytes or fewer.", "error");
       return null;
+    }
+    if (sendForm.memoType === "hash") {
+      const normalizedHash = sendForm.memo.replace(/\s/g, "");
+      if (!normalizedHash) {
+        return showToast("Hash memo is required.", "error");
+      }
+      if (!/^[0-9a-fA-F]{64}$/.test(normalizedHash)) {
+        return showToast("Hash memos must be exactly 64 hexadecimal characters.", "error");
+      }
     }
 
     const selected = balances.find((b) => b.key === sendForm.assetKey);
@@ -1627,8 +1654,7 @@ export default function App() {
       );
       startTxWatch(result.hash);
     } catch (err) {
-      // Preserve form values if the user refuses to sign or submission fails.
-      showToast(err.message || "Payment failed.", "error");
+      await handleSubmitFailure(err, err.message || "Payment failed.");
     } finally {
       submitGuardRef.current.end("send");
       setLoading("");
@@ -1771,9 +1797,7 @@ export default function App() {
       showToast(`Path payment submitted · ${result.hash.slice(0, 12)}…`);
       startTxWatch(result.hash);
     } catch (err) {
-      if (!err.preSign) trackFailedSubmit("pathPayment", err);
-      setTransactionFailure(err.transactionFailure ?? null);
-      showToast(err.message || "Path payment failed.", "error");
+      await handleSubmitFailure(err, err.message || "Path payment failed.");
     } finally {
       submitGuardRef.current.end("path");
       setLoading("");
@@ -1997,30 +2021,58 @@ export default function App() {
     }
   };
 
-  const handleTrades = async () => {
+  const handleSacTransfer = async (e) => {
+    e.preventDefault();
     if (!publicKey) return showToast("Connect Freighter first.", "error");
-    setLoading("trades");
+    const asset = balances.find((b) => b.key === sacForm.assetKey && !b.isNative);
+    if (!asset) return showToast("Choose a credit asset you hold.", "error");
+    if (!sacForm.destination || !sacForm.amount) {
+      return showToast("Destination and amount are required.", "error");
+    }
+    setLoading("sac");
     try {
-      const page = await getTrades(publicKey);
-      setTrades(page.records);
-      setTradesNextCursor(page.nextCursor);
-      if (page.records.length === 0) showToast("No trades yet.", "info");
-    } catch (e) {
-      showToast(e.message || "Could not load trades.", "error");
+      const result = await sendSacTransferWithFreighter({
+        publicKey,
+        destination: sacForm.destination,
+        amount: sacForm.amount,
+        asset: { isNative: false, code: asset.code, issuer: asset.issuer },
+        availableBalance: asset.balance,
+      });
+      showToast(`SAC transfer submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
+      setSacForm({ assetKey: "", destination: "", amount: "" });
+      refreshBalances();
+    } catch (err) {
+      await handleSubmitFailure(err, err.message || "SAC transfer failed.");
     } finally {
       setLoading("");
     }
   };
 
-  const handleLoadMoreTrades = async () => {
-    if (!publicKey || !tradesNextCursor) return;
-    setLoading("trades-more");
+  const handleInspectInnerEnvelope = () => {
     try {
-      const page = await getTrades(publicKey, undefined, tradesNextCursor);
-      setTrades((previous) => [...previous, ...page.records]);
-      setTradesNextCursor(page.nextCursor);
-    } catch (e) {
-      showToast(e.message || "Could not load older trades.", "error");
+      const info = inspectInnerEnvelope(feeBumpForm.innerXdr);
+      setInnerEnvelopeInfo(info);
+      setFeeBumpResult(null);
+    } catch (err) {
+      setInnerEnvelopeInfo(null);
+      showToast(err.message || "Invalid inner envelope.", "error");
+    }
+  };
+
+  const handleFeeBump = async (e) => {
+    e.preventDefault();
+    if (!publicKey) return showToast("Connect Freighter first.", "error");
+    setLoading("fee-bump");
+    try {
+      const result = await feeBumpInnerEnvelopeWithFreighter(
+        publicKey,
+        feeBumpForm.innerXdr,
+        feeBumpForm.feePerOperation
+      );
+      setFeeBumpResult(result);
+      showToast(`Fee-bump submitted · ${result.hash.slice(0, 12)}…`, "success", explorerTxUrl(result.hash));
+    } catch (err) {
+      await handleSubmitFailure(err, err.message || "Fee-bump failed.");
     } finally {
       setLoading("");
     }
@@ -4131,6 +4183,43 @@ export default function App() {
                   ))}
                 </div>
               )}
+
+              <div className="section">
+                <h3 className="subhead">Claimable balances you can claim</h3>
+                {claimableToClaim.length > 0 ? (
+                  <ul className="balance-list">
+                    {claimableToClaim.map((balance) => (
+                      <li key={balance.id} className="balance-row">
+                        <div>
+                          <strong>{balance.amount} {balance.asset}</strong>
+                          {balance.claimStatus === "not-yet" ? (
+                            <span className="muted">
+                              Not yet claimable — opens{" "}
+                              {new Date(balance.claimOpensAt).toLocaleString()}
+                            </span>
+                          ) : balance.claimStatus === "claimable" ? (
+                            <span className="muted">Claimable now</span>
+                          ) : (
+                            <span className="muted">Claim status unknown</span>
+                          )}
+                        </div>
+                        {balance.claimStatus === "claimable" && (
+                          <button
+                            className="btn btn--primary btn--sm"
+                            type="button"
+                            onClick={() => handleClaimClaimable(balance)}
+                            disabled={loading === `claimable-${balance.id}`}
+                          >
+                            {loading === `claimable-${balance.id}` ? "Claiming…" : "Claim"}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">No claimable balances you can claim.</p>
+                )}
+              </div>
 
               <div className="section">
                 <h3 className="subhead">Claimable balances you created</h3>
@@ -7610,6 +7699,62 @@ export default function App() {
                       )}
                     </div>
                   ))}
+                  <div className="subhead">Send SAC asset balance</div>
+                  <form className="form" onSubmit={handleSacTransfer}>
+                    <label className="label" htmlFor="sac-asset">Credit asset</label>
+                    <select id="sac-asset" className="input" value={sacForm.assetKey} onChange={(e) => setSacForm({ ...sacForm, assetKey: e.target.value })}>
+                      <option value="">Choose held credit asset</option>
+                      {balances.filter((b) => !b.isNative).map((b) => (
+                        <option key={b.key} value={b.key}>{b.code} · {b.balance}</option>
+                      ))}
+                    </select>
+                    <label className="label" htmlFor="sac-destination">Destination</label>
+                    <input id="sac-destination" className="input" placeholder="G…" value={sacForm.destination} onChange={(e) => setSacForm({ ...sacForm, destination: e.target.value })} required />
+                    <label className="label" htmlFor="sac-amount">Amount</label>
+                    <input id="sac-amount" className="input" type="number" step="0.0000001" min="0.0000001" value={sacForm.amount} onChange={(e) => setSacForm({ ...sacForm, amount: e.target.value })} required />
+                    <button className="btn btn--primary" type="submit" disabled={loading === "sac" || requireWallet}>
+                      {loading === "sac" ? <><Spinner /> Signing in Freighter…</> : "Send SAC transfer"}
+                    </button>
+                  </form>
+
+                  <div className="subhead">Fee-bump a pasted envelope</div>
+                  <form className="form" onSubmit={handleFeeBump}>
+                    <label className="label" htmlFor="inner-xdr">Inner envelope XDR</label>
+                    <textarea id="inner-xdr" className="input" rows="5" value={feeBumpForm.innerXdr} onChange={(e) => { setFeeBumpForm({ ...feeBumpForm, innerXdr: e.target.value }); setInnerEnvelopeInfo(null); }} placeholder="Paste inner transaction envelope" />
+                    <button className="btn btn--secondary" type="button" onClick={handleInspectInnerEnvelope} disabled={!feeBumpForm.innerXdr.trim()}>Inspect envelope</button>
+                    {innerEnvelopeInfo && (
+                      <div className="info-box">
+                        <span className="eyebrow">Inner transaction</span>
+                        <code>Source: {innerEnvelopeInfo.source}</code>
+                        <code>Inner fee: {innerEnvelopeInfo.fee}</code>
+                        <code>Operations: {innerEnvelopeInfo.operationCount}</code>
+                      </div>
+                    )}
+                    <label className="label" htmlFor="fee-per-operation">Fee per operation (stroops)</label>
+                    <input id="fee-per-operation" className="input" type="number" min="1" step="1" value={feeBumpForm.feePerOperation} onChange={(e) => setFeeBumpForm({ ...feeBumpForm, feePerOperation: e.target.value })} required />
+                    <button className="btn btn--primary" type="submit" disabled={loading === "fee-bump" || requireWallet}>Build & submit fee-bump</button>
+                  </form>
+                  {feeBumpResult && (
+                    <div className="info-box">
+                      <span className="eyebrow">Fee-bump submitted</span>
+                      <code>{feeBumpResult.hash}</code>
+                    </div>
+                  )}
+
+                  {lastRegisterTx && (
+                    <div className="info-box">
+                      <span className="eyebrow">Register tx</span>
+                      <code>{lastRegisterTx.hash}</code>
+                      <a
+                        href={explorerTxUrl(lastRegisterTx.hash)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-link"
+                      >
+                        Explorer ↗
+                      </a>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -27,9 +27,6 @@ const HORIZON_429_MAX_WAIT_SEC = 30;
  */
 const horizon429BackoffByNetwork = new Map();
 
-function getServer() {
-  return new StellarSdk.Horizon.Server(getActiveNetwork().horizonUrl);
-}
 
 /** @param {unknown} error */
 export function isHorizon429(error) {
@@ -114,18 +111,53 @@ function defaultSleep(ms, signal) {
       reject(abortError());
       return;
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(abortError());
-      },
-      { once: true }
-    );
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortError());
+    }
+
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
+/**
+ * Run a Horizon lab read with shared per-network 429 backoff.
+ *
+ * On 429: waits Retry-After (or 2/4/8…≤30s), then rejects with
+ * {@link HORIZON_SLOWDOWN_MESSAGE}. A later success resets the clock.
+ * A 500 (or any non-429) is rethrown unchanged. The wait is cancelled when
+ * `signal` aborts (unmount / network change).
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {(ms: number, signal?: AbortSignal) => Promise<void>} [options.sleep]
+ * @returns {Promise<T>}
+ */
+export async function withHorizon429Backoff(fn, options = {}) {
+  const { signal, sleep = defaultSleep } = options;
+
+  if (signal?.aborted) throw abortError();
+
+  try {
+    const result = await fn();
+    resetHorizon429Backoff();
+    return result;
+  } catch (error) {
+    if (!isHorizon429(error)) throw error;
+
+    const waitSeconds = recordHorizon429(error);
+    await sleep(waitSeconds * 1000, signal);
+    throw new Error(HORIZON_SLOWDOWN_MESSAGE);
+  }
+}
 export function validateAccountMerge(source, destination, retypeDestination) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(source)) {
     throw new Error("Connect a valid Freighter address first.");
@@ -776,6 +808,7 @@ export async function getAccountDetails(publicKey, options = {}) {
   }, options);
 }
 
+
 function offerAssetDescriptor(asset) {
   if (asset === "native" || asset?.asset_type === "native") {
     return { isNative: true };
@@ -800,11 +833,97 @@ function offerAssetDescriptor(asset) {
   }
   throw new Error("Horizon returned an invalid offer asset.");
 }
+
+/**
+ * Classify a claim predicate for display.
+ *
+ * Returns `claimable` when the predicate can be satisfied now, `not-yet` when
+ * it is gated behind a future absolute time (with `opensAt` set to that ISO
+ * time), and `unknown` for any predicate this lab cannot read. An unreadable
+ * predicate must never be offered a claim button.
+ *
+ * @param {object|null|undefined} predicate Horizon claim predicate.
+ * @param {number} [nowMs] Current time in ms (injectable for tests).
+ * @returns {{ status: "claimable"|"not-yet"|"unknown", opensAt: string|null }}
+ */
+export function classifyClaimPredicate(predicate, nowMs = Date.now()) {
+  if (!predicate || typeof predicate !== "object") {
+    return { status: "unknown", opensAt: null };
+  }
+
+  if (predicate.unconditional === true) {
+    return { status: "claimable", opensAt: null };
+  }
+  // not-before: { not: { abs_before: ISO } } opens once that time passes.
+  if (
+    predicate.not &&
+    typeof predicate.not === "object" &&
+    predicate.not.abs_before
+  ) {
+    const opensMs = Date.parse(predicate.not.abs_before);
+    if (Number.isNaN(opensMs)) return { status: "unknown", opensAt: null };
+    return opensMs <= nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "not-yet", opensAt: new Date(opensMs).toISOString() };
+  }
+
+  // before-absolute: { abs_before: ISO } claimable only until that time.
+  if (predicate.abs_before) {
+    const closesMs = Date.parse(predicate.abs_before);
+    if (Number.isNaN(closesMs)) return { status: "unknown", opensAt: null };
+    return closesMs > nowMs
+      ? { status: "claimable", opensAt: null }
+      : { status: "unknown", opensAt: null };
+  }
+
+  return { status: "unknown", opensAt: null };
+}
+
+/** Resolve the connected account's claimant predicate status for a balance. */
+export function claimStatusForAccount(balance, publicKey, nowMs = Date.now()) {
+  const claimants = Array.isArray(balance?.claimants) ? balance.claimants : [];
+  const claimant = claimants.find((entry) => entry?.destination === publicKey);
+  if (!claimant) return { status: "unknown", opensAt: null };
+  return classifyClaimPredicate(claimant.predicate, nowMs);
+}
+
+export async function getClaimableBalancesForClaimant(publicKey) {
+  if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error("Connect a valid Freighter address first.");
+  }
+
+  const page = await getServer()
+    .claimableBalances()
+    .claimant(publicKey)
+    .limit(200)
+    .order("desc")
+    .call();
+
+  return (page.records || []).map((balance) => {
+    const { status, opensAt } = claimStatusForAccount(balance, publicKey);
+    return {
+      id: balance.id,
+      asset:
+        balance.asset === "native"
+          ? "XLM"
+          : `${balance.asset_code || balance.asset}`,
+      assetCode: balance.asset_code,
+      assetIssuer: balance.asset_issuer,
+      amount: balance.amount,
+      claimants: balance.claimants || [],
+      sponsor: balance.sponsor || null,
+      claimStatus: status,
+      claimOpensAt: opensAt,
+    };
+  });
+}
+
 /** Load all open offers owned by the connected account from Horizon. */
 /**
  * Load and normalize the active offers for a Stellar account.
  */
 /** Read every open offer for an account, paging through Horizon. */
+
 export async function getOpenOffers(publicKey, options = {}) {
   return withHorizon429Backoff(async () => {
     let page = await getServer().offers().forAccount(publicKey).limit(200).call();
@@ -1036,6 +1155,7 @@ export async function getClaimableBalances(publicKey) {
 }
 
 export const listClaimableBalances = getClaimableBalances;
+
 /**
  * Load one liquidity pool (both reserves and total shares) from Horizon.
  *
@@ -1484,6 +1604,25 @@ function horizonAssetLabel(asset = {}) {
 }
 
 /**
+ * Load one page of trades for an account.
+ *
+ * @param {string} publicKey Account to page through.
+ * @param {number} [limit] Page size; Horizon caps it at 200 server-side.
+ * @param {string} [cursor] Paging cursor from the previous page; omit for the
+ *   first page.
+ * @returns {Promise<{ records: object[], nextCursor: string|null }>} The
+ *   mapped trade records plus the cursor for the next page (null on the last
+ *   page).
+
+ */
+/**
+ * List transactions for an account that are still pending on Horizon.
+ *
+ * Hits `GET {horizon}/accounts/{id}/pending_transactions`. A 404 means an
+ * empty queue (not an error). Applied records in the payload are dropped.
+ *
+ * @param {string} publicKey Connected account.
+ * @returns {Promise<object[]>} Pending rows with hash, fee, and sequence.
  * Map a Horizon offer record into the fields the watch panel renders. The
  * remaining `amount` shrinks as the offer fills; `price` is the offered price.
  */
@@ -1609,7 +1748,6 @@ export async function getAccountTrades(publicKey, { limit = 10, cursor } = {}) {
   if (!StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     throw new Error("Connect a valid Freighter address first.");
   }
-
   let builder = getServer().trades().forAccount(publicKey).limit(limit).order("desc");
   if (cursor) builder = builder.cursor(cursor);
   const response = await builder.call();
